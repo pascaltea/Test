@@ -510,6 +510,7 @@ def cmd_read(a):
         "message_id": (msg.get("Message-ID") or "").strip(),
         "in_reply_to": (msg.get("In-Reply-To") or "").strip(),
         "body": body[:a.max_chars], "body_truncated": truncated,
+        **({"html": html_part(msg)[:a.max_chars]} if getattr(a, "html", False) else {}),
         "attachments": [{k: v for k, v in at.items() if k != "_data"} for at in atts],
         "saved": saved,
     }, ensure_ascii=False, indent=1))
@@ -561,7 +562,334 @@ def quote_original(msg):
     return head + "\n\n" + "\n".join("> " + line for line in body.splitlines())
 
 
-def build_draft(frm, to, cc, subject, body, original=None):
+# ---------- mise en forme : reprendre la typo et la signature d'un vrai mail envoye ----------
+
+from html.parser import HTMLParser
+
+VOID_TAGS = {"br", "img", "hr", "meta", "link", "input", "area", "base", "col", "embed", "source", "track", "wbr"}
+BLOCK_TAGS = {"div", "p", "tr", "li", "table", "blockquote", "h1", "h2", "h3", "h4", "ul", "ol", "pre"}
+SKIP_TEXT_TAGS = {"script", "style", "head", "title"}
+QUOTE_CLASSES = ("ik_mail_quote", "gmail_quote", "moz-cite-prefix", "yahoo_quoted", "outlookmessageheader", "gmail_attr")
+QUOTE_IDS = ("divrplyfwdmsg", "appendonsend", "mail-editor-reference-message-container")
+QUOTE_TEXT_RE = re.compile(
+    r"^\s*(Le\s.{5,120}\sa écrit|On\s.{5,120}\swrote|Début du message réexpédié|Begin forwarded message|"
+    r"-{2,}\s*(Original|Message d'origine|Forwarded)|De\s*:\s|From\s*:\s)", re.I | re.S)
+
+
+class HNode:
+    __slots__ = ("tag", "raw", "attrs", "children", "parent", "data")
+
+    def __init__(self, tag=None, raw="", attrs=None, parent=None, data=""):
+        self.tag, self.raw, self.attrs, self.parent, self.data = tag, raw, dict(attrs or []), parent, data
+        self.children = []
+
+    def html(self):
+        if self.tag is None:
+            return self.data
+        if self.tag == "#root":
+            return "".join(c.html() for c in self.children)
+        inner = "".join(c.html() for c in self.children)
+        return self.raw + inner + ("" if self.tag in VOID_TAGS else f"</{self.tag}>")
+
+    def text(self):
+        if self.tag is None:
+            return html.unescape(self.data)
+        if self.tag in SKIP_TEXT_TAGS or self.tag == "#comment":
+            return ""
+        out = []
+        for c in self.children:
+            t = c.text()
+            if c.tag in BLOCK_TAGS:
+                t = "\n" + t + "\n"
+            elif c.tag == "br":
+                t = "\n"
+            out.append(t)
+        return "".join(out)
+
+    def walk(self):
+        yield self
+        for c in self.children:
+            yield from c.walk()
+
+    def ancestors(self):
+        n = self.parent
+        while n is not None:
+            yield n
+            n = n.parent
+
+
+class HTree(HTMLParser):
+    """Arbre HTML minimal qui conserve le texte source de chaque balise, pour le recopier a l'identique."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.root = HNode("#root")
+        self.cur = self.root
+
+    def handle_starttag(self, tag, attrs):
+        n = HNode(tag, self.get_starttag_text() or f"<{tag}>", attrs, self.cur)
+        self.cur.children.append(n)
+        if tag not in VOID_TAGS:
+            self.cur = n
+
+    def handle_startendtag(self, tag, attrs):
+        raw = self.get_starttag_text() or f"<{tag}>"
+        n = HNode(tag, raw, attrs, self.cur)
+        self.cur.children.append(n)
+        if tag not in VOID_TAGS:
+            n.raw = raw.rstrip("/>").rstrip() + ">"
+
+    def handle_endtag(self, tag):
+        n = self.cur
+        while n is not None and n.tag != tag:
+            n = n.parent
+        if n is not None and n.parent is not None:
+            self.cur = n.parent
+
+    def _text(self, data):
+        self.cur.children.append(HNode(None, parent=self.cur, data=data))
+
+    def handle_data(self, data):
+        self._text(data)
+
+    def handle_entityref(self, name):
+        self._text(f"&{name};")
+
+    def handle_charref(self, name):
+        self._text(f"&#{name};")
+
+    def handle_comment(self, data):
+        self.cur.children.append(HNode("#comment", f"<!--{data}-->", parent=self.cur))
+
+    def handle_decl(self, decl):
+        pass
+
+
+def parse_html(s):
+    t = HTree()
+    try:
+        t.feed(s)
+        t.close()
+    except Exception:
+        pass
+    for n in t.root.walk():  # un commentaire se serialise tel quel
+        if n.tag == "#comment":
+            n.data, n.tag = n.raw, None
+    return t.root
+
+
+def is_quote(n):
+    if n.tag is None:
+        return False
+    if n.tag == "blockquote":
+        return True
+    cls = (n.attrs.get("class") or "").lower()
+    if any(c in cls for c in QUOTE_CLASSES) or (n.attrs.get("id") or "").lower() in QUOTE_IDS:
+        return True
+    return n.tag in ("div", "p", "span", "b") and bool(QUOTE_TEXT_RE.match(n.text().replace("\xa0", " ")))
+
+
+def has_quote(n):
+    return any(is_quote(x) for x in n.walk())
+
+
+def css_decls(style):
+    out = {}
+    for part in (style or "").split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            out[k.strip().lower()] = v.strip()
+    return out
+
+
+FONT_PROPS = ("font-family", "font-size", "color", "line-height")
+
+
+def font_style(nodes):
+    """Fusionne les styles de police portes par une chaine d'elements (du plus externe au plus interne)."""
+    merged = {}
+    for n in nodes:
+        if n.tag is None:
+            continue
+        d = css_decls(n.attrs.get("style"))
+        if n.tag == "font":
+            if n.attrs.get("face"):
+                d.setdefault("font-family", n.attrs["face"])
+            if n.attrs.get("color"):
+                d.setdefault("color", n.attrs["color"])
+        for k in FONT_PROPS:
+            if d.get(k):
+                merged[k] = d[k]
+    return "; ".join(f"{k}: {v}" for k, v in merged.items())
+
+
+def analyse_sent_html(src, name):
+    """Extrait d'un mail envoye : la signature (HTML exact), le style de police du texte, les styles d'en-tete.
+    Renvoie None si aucune signature complete n'est reconnue."""
+    root = parse_html(src)
+    body = next((n for n in root.walk() if n.tag == "body"), root)
+    key = name.casefold()
+    target = None
+    for n in body.walk():
+        if n.tag is None:
+            txt = html.unescape(n.data).replace("\xa0", " ").casefold()
+            # le nom doit ouvrir la ligne : au milieu d'une phrase, ce n'est pas une signature
+            if key in txt and not txt.split(key, 1)[0].strip() and not any(is_quote(a) for a in n.ancestors()):
+                target = n
+                break
+    if target is None:
+        return None
+    e = target if target.parent is body else target.parent
+
+    def text_before(parent, child):
+        out = []
+        for c in parent.children:
+            if c is child:
+                break
+            out.append(c.text())
+        return "".join(out).replace("\xa0", " ").strip()
+
+    if e is not target and text_before(e, target):
+        return None  # le nom est au milieu d'une phrase, pas en tete de signature
+    while e.parent is not None and e.parent is not body:
+        par = e.parent
+        if text_before(par, e) or has_quote(par):
+            break
+        e = par
+    par = e.parent or body
+    start = par.children.index(e)
+    sig = []
+    for n in par.children[start:]:
+        if is_quote(n) or has_quote(n):
+            break
+        sig.append(n)
+    while sig and not sig[-1].text().replace("\xa0", " ").strip() and not any(x.tag == "img" for x in sig[-1].walk()):
+        sig.pop()
+    sig_text = re.sub(r"\n\s*\n+", "\n", "".join(("\n" + n.text() + "\n") if n.tag in BLOCK_TAGS else n.text() for n in sig)).strip()
+    sig_text = sig_text.replace("\xa0", " ")
+    if not (40 <= len(sig_text) <= 1500) or not (re.search(r"\d[\d .]{6,}\d", sig_text) or "www." in sig_text.lower() or "@" in sig_text):
+        return None  # signature courte (prenom seul) : on cherche un mail avec la signature complete
+    sig_chain = [a for a in reversed(list(e.ancestors())) if a.tag not in ("#root", "html", "body")]
+    sig_html = "".join(n.html() for n in sig)
+    sig_style = font_style([body] + sig_chain)
+    if sig_style:
+        sig_html = f'<div style="{html.escape(sig_style, quote=True)}">{sig_html}</div>'
+
+    # style du texte : premier texte du corps, hors signature et hors citation
+    sig_ids = {id(x) for n in sig for x in n.walk()}
+    first = None
+    for n in body.walk():
+        if n.tag is None and html.unescape(n.data).replace("\xa0", " ").strip() and id(n) not in sig_ids:
+            if not any(is_quote(a) or a.tag in SKIP_TEXT_TAGS for a in n.ancestors()):
+                first = n
+                break
+    chain = [body] + ([a for a in reversed(list(first.ancestors())) if a.tag not in ("#root", "html", "body")] if first else [])
+    para = next((a for a in (first.ancestors() if first else []) if a.tag in ("div", "p")), None)
+    para_open = para.raw if para is not None and para is not body and len(para.raw) < 400 else "<div>"
+    para_tag = para.tag if para_open != "<div>" else "div"
+    head = next((n for n in root.walk() if n.tag == "head"), None)
+    head_styles = "".join(n.html() for n in head.children if n.tag == "style") if head else ""
+    body_attrs = body.raw[5:-1] if body.tag == "body" and body.raw.lower().startswith("<body") else ""
+    return {"sig_html": sig_html, "sig_text": sig_text, "text_style": font_style(chain),
+            "para_open": para_open, "para_tag": para_tag, "head_styles": head_styles, "body_attrs": body_attrs}
+
+
+def html_part(msg):
+    for part in msg.walk():
+        if not part.is_multipart() and part.get_content_type() == "text/html" and not part.get_filename():
+            try:
+                return part.get_content()
+            except Exception:
+                return (part.get_payload(decode=True) or b"").decode("utf-8", "replace")
+    return ""
+
+
+def sent_template(m, folders, name, scan=40, max_size=400000):
+    """Cherche, du plus recent au plus ancien, un mail envoye en HTML qui porte la signature complete."""
+    sent = find_folder(folders, "\\sent", ("sent", "sent items", "sent messages", "envoyés", "éléments envoyés", "inbox.sent"))
+    if not sent or not name:
+        return None
+    typ, _ = m.select(quote(sent), readonly=True)
+    if typ != "OK":
+        return None
+    typ, data = m.uid("SEARCH", None, "ALL")
+    uids = (data[0] or b"").split() if typ == "OK" and data else []
+    for uid in reversed(uids[-scan:]):
+        typ, data = m.uid("FETCH", uid.decode(), "(RFC822.SIZE)")
+        meta = b" ".join(p if isinstance(p, bytes) else p[0] for p in data or [] if p)
+        mo = re.search(rb"RFC822\.SIZE (\d+)", meta)
+        if mo and int(mo.group(1)) > max_size:
+            continue
+        typ, data = m.uid("FETCH", uid.decode(), "(BODY.PEEK[])")
+        raw = next((p[1] for p in data or [] if isinstance(p, tuple)), None)
+        if not raw:
+            continue
+        src = html_part(email.message_from_bytes(raw, policy=email.policy.default))
+        if not src:
+            continue
+        try:
+            tpl = analyse_sent_html(src, name)
+        except Exception:
+            tpl = None
+        if tpl:
+            tpl["source_uid"] = uid.decode()
+            return tpl
+    return None
+
+
+def strip_signature(body, sig_text):
+    """Retire du texte fourni une signature deja recopiee en fin de message, pour ne pas la doubler."""
+    norm = lambda x: re.sub(r"\s+", " ", x).strip().casefold()
+    sig_lines = {norm(x) for x in sig_text.splitlines() if norm(x)}
+    lines = body.rstrip().splitlines()
+    cut = len(lines)
+    while cut > 0 and (not norm(lines[cut - 1]) or norm(lines[cut - 1]) in sig_lines):
+        cut -= 1
+    removed = [x for x in lines[cut:] if norm(x)]
+    return ("\n".join(lines[:cut]).rstrip() if len(removed) >= 2 else body.rstrip())
+
+
+def clean_quoted_html(src):
+    root = parse_html(src)
+    body = next((n for n in root.walk() if n.tag == "body"), root)
+    for n in list(body.walk()):
+        if n.tag in ("script", "style") or (n.tag == "img" and (n.attrs.get("src") or "").lower().startswith("cid:")):
+            if n.parent is not None:
+                n.parent.children.remove(n)
+    return "".join(c.html() for c in body.children)
+
+
+def text_to_html(text, para_open, para_tag):
+    out = []
+    for line in text.split("\n"):
+        out.append(f"{para_open}{html.escape(line, quote=False) if line.strip() else '<br>'}</{para_tag}>")
+    return "".join(out)
+
+
+def build_html(body, tpl, original=None, body_html=None):
+    empty = f"{tpl['para_open']}<br></{tpl['para_tag']}>"
+    inner = body_html if body_html else text_to_html(body, tpl["para_open"], tpl["para_tag"]) + empty + tpl["sig_html"]
+    if tpl["text_style"] and not body_html:
+        inner = f'<div style="{html.escape(tpl["text_style"], quote=True)}">{inner}</div>'
+    quoted = ""
+    if original is not None:
+        try:
+            when = parsedate_to_datetime(original.get("Date")).strftime("%d.%m.%Y à %H:%M")
+        except Exception:
+            when = hdr(original.get("Date"))
+        oh = html_part(original)
+        if oh:
+            oq = clean_quoted_html(oh)
+        else:
+            ot, _ = body_and_attachments(original)
+            oq = html.escape(ot[:MAX_DRAFT_CHARS], quote=False).replace("\n", "<br>")
+        quoted = (f'<div><br></div><blockquote type="cite"><div>Le {html.escape(when)}, '
+                  f'{html.escape(hdr(original.get("From")))} a écrit :</div><br>{oq}</blockquote>')
+    return ('<html><head><meta http-equiv="content-type" content="text/html; charset=utf-8">'
+            f'{tpl["head_styles"]}</head><body{tpl["body_attrs"]}>{inner}{quoted}</body></html>')
+
+
+def build_draft(frm, to, cc, subject, body, original=None, tpl=None, body_html=None):
     from email.message import EmailMessage
     from email.utils import formatdate, make_msgid
     msg = EmailMessage()
@@ -574,6 +902,8 @@ def build_draft(frm, to, cc, subject, body, original=None):
     domain = frm.rsplit("@", 1)[-1].strip("> ") or "localhost"
     msg["Message-ID"] = make_msgid(domain=domain)
     text = body.rstrip() + "\n"
+    if tpl is not None and not body_html:
+        text += "\n" + tpl["sig_text"] + "\n"
     if original is not None:
         mid = (original.get("Message-ID") or "").strip()
         if mid:
@@ -582,6 +912,8 @@ def build_draft(frm, to, cc, subject, body, original=None):
             msg["References"] = refs
         text += "\n" + quote_original(original) + "\n"
     msg.set_content(text, subtype="plain", charset="utf-8")
+    if tpl is not None:
+        msg.add_alternative(build_html(body, tpl, original, body_html), subtype="html", charset="utf-8")
     return msg
 
 
@@ -638,7 +970,19 @@ def cmd_draft(a):
         die("Objet manquant (subject).")
 
     frm = last_sent_from(m, folders, acc["user"])
-    msg = build_draft(frm, to, cc, subject, body, original)
+    tpl, body_html = None, str(req.get("body_html") or "").strip()
+    if len(body_html) > 60000:
+        m.logout()
+        die("body_html trop long (maximum 60000 caracteres).")
+    if req.get("signature", True) is not False or body_html:
+        display = re.sub(r"\s*<[^>]*>\s*$", "", frm).strip(' "')
+        tpl = sent_template(m, folders, display if "@" not in display else "")
+        if tpl is not None and not body_html:
+            body = strip_signature(body, tpl["sig_text"])
+        if tpl is None and body_html:
+            tpl = {"sig_html": "", "sig_text": "", "text_style": "", "para_open": "<div>", "para_tag": "div",
+                   "head_styles": "", "body_attrs": ""}
+    msg = build_draft(frm, to, cc, subject, body, original, tpl, body_html or None)
     typ, data = m.append(quote(drafts), "(\\Draft \\Seen)", imaplib.Time2Internaldate(time.time()), msg.as_bytes())
     m.logout()
     if typ != "OK":
@@ -646,6 +990,8 @@ def cmd_draft(a):
     print(json.dumps({
         "ok": True, "account": acc["name"], "folder": drafts, "from": frm, "to": to, "cc": cc,
         "subject": subject, "reply_to_uid": reply_uid or None,
+        "format": ("html fourni" if body_html else "typo et signature reprises du mail envoye uid " + tpl["source_uid"]) if tpl else "texte simple (aucun mail envoye avec signature complete trouve)",
+        "signature": (tpl or {}).get("sig_text") or None,
         "note": "Brouillon depose. Rien n'a ete envoye : l'envoi se fait a la main depuis la boite.",
     }, ensure_ascii=False, indent=1))
 
@@ -701,6 +1047,7 @@ def main():
     s.add_argument("--uid", required=True)
     s.add_argument("--max-chars", type=int, default=20000)
     s.add_argument("--save-attachments", metavar="DOSSIER")
+    s.add_argument("--html", action="store_true", help="ajouter le code HTML brut du message")
     s.set_defaults(fn=cmd_read)
 
     s = sub.add_parser("draft", help="deposer un brouillon (JSON sur l'entree standard), sans rien envoyer")

@@ -85,3 +85,5 @@ L'outil `mail_draft` dépose un brouillon dans le dossier Brouillons d'un compte
 Par défaut, seul le compte `dts` est autorisé. Pour changer la liste, ajouter dans `/etc/mail-mcp.env` une ligne `MAIL_DRAFT_ACCOUNTS=dts,autre` puis `sudo systemctl restart mail-mcp`.
 
 Pour une réponse, le brouillon reprend le destinataire, l'objet « Re: », le fil de discussion et la citation du message d'origine. Le nom d'expéditeur est repris du dernier mail envoyé.
+
+La police et la signature sont recopiées à l'identique depuis le dernier mail envoyé en HTML qui porte la signature complète (les 40 derniers mails envoyés sont examinés). Si aucun n'est trouvé, le brouillon est en texte simple.

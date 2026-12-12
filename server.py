@@ -108,11 +108,15 @@ async def mail_search(
 
 
 @mcp.tool(annotations=RO, title="Lire un mail")
-async def mail_read(account: str, uid: str, folder: str = "INBOX", max_chars: int = 20000) -> str:
+async def mail_read(account: str, uid: str, folder: str = "INBOX", max_chars: int = 20000, html: bool = False) -> str:
     """Lit un mail complet (texte et liste des pieces jointes) sans le marquer comme lu.
-    Reprendre account, folder et uid tels que renvoyes par mail_search."""
-    return await run_mail("read", "--account", account, "--folder", folder,
-                          "--uid", str(uid), "--max-chars", str(max(500, min(max_chars, 100000))))
+    Reprendre account, folder et uid tels que renvoyes par mail_search.
+    html=true ajoute le code HTML brut du message (pour examiner sa mise en forme)."""
+    args = ["read", "--account", account, "--folder", folder,
+            "--uid", str(uid), "--max-chars", str(max(500, min(max_chars, 100000)))]
+    if html:
+        args.append("--html")
+    return await run_mail(*args)
 
 
 WR = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
@@ -127,17 +131,25 @@ async def mail_draft(
     cc: Optional[str] = None,
     reply_uid: Optional[str] = None,
     reply_folder: str = "INBOX",
+    signature: bool = True,
+    body_html: Optional[str] = None,
 ) -> str:
     """Depose un brouillon dans le dossier Brouillons du compte. N'ENVOIE RIEN : l'utilisateur
     relit, modifie et envoie lui-meme depuis sa boite. Autorise seulement pour certains comptes.
-    - body : le texte du mail, signature comprise, en texte simple
+    - body : le texte du mail en texte simple, SANS signature. La signature et la police sont
+      reprises automatiquement, a l'identique, du dernier mail envoye depuis ce compte qui porte
+      la signature complete (signature=false pour ne rien ajouter). Une signature recopiee par
+      erreur en fin de body est retiree pour ne pas la doubler.
+    - body_html : facultatif, a n'utiliser que sur demande : code HTML complet du corps et de la
+      signature, qui remplace la mise en forme automatique.
     - Pour repondre a un message : reply_uid et reply_folder (tels que renvoyes par mail_search).
       Le destinataire, l'objet "Re:" et la citation du message d'origine sont alors ajoutes
       automatiquement ; to, subject et cc restent facultatifs.
     - Pour un nouveau mail : to et subject sont obligatoires.
     """
     payload = {"account": account, "body": body, "to": to, "subject": subject, "cc": cc,
-               "reply_uid": reply_uid, "reply_folder": reply_folder}
+               "reply_uid": reply_uid, "reply_folder": reply_folder,
+               "signature": signature, "body_html": body_html}
     return await run_mail("draft", stdin=json.dumps(payload).encode("utf-8"))
 
 
