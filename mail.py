@@ -515,6 +515,141 @@ def cmd_read(a):
     }, ensure_ascii=False, indent=1))
 
 
+# ---------- brouillons (depot uniquement : IMAP ne peut pas envoyer) ----------
+
+DRAFT_ACCOUNTS = [x.strip() for x in os.environ.get("MAIL_DRAFT_ACCOUNTS", "dts").split(",") if x.strip()]
+MAX_DRAFT_CHARS = 20000
+
+
+def find_folder(folders, flag, names):
+    for f in folders:
+        if flag in f["flags"].lower():
+            return f["folder"]
+    low = {f["folder"].lower(): f["folder"] for f in folders}
+    for n in names:
+        if n in low:
+            return low[n]
+    return None
+
+
+def last_sent_from(m, folders, fallback):
+    """Reprend l'en-tete From du dernier mail envoye, pour que le brouillon porte le meme nom d'expediteur."""
+    sent = find_folder(folders, "\\sent", ("sent", "sent items", "sent messages", "envoyés", "éléments envoyés", "inbox.sent"))
+    if not sent:
+        return fallback
+    typ, _ = m.select(quote(sent), readonly=True)
+    if typ != "OK":
+        return fallback
+    typ, data = m.uid("SEARCH", None, "ALL")
+    uids = (data[0] or b"").split() if typ == "OK" and data else []
+    if not uids:
+        return fallback
+    typ, data = m.uid("FETCH", uids[-1].decode(), "(BODY.PEEK[HEADER.FIELDS (FROM)])")
+    raw = next((p[1] for p in data or [] if isinstance(p, tuple)), b"")
+    frm = hdr(email.message_from_bytes(raw).get("From"))
+    return frm if frm and fallback.lower() in frm.lower() else fallback
+
+
+def quote_original(msg):
+    body, _ = body_and_attachments(msg)
+    body = body[:MAX_DRAFT_CHARS]
+    try:
+        when = parsedate_to_datetime(msg.get("Date")).strftime("%d.%m.%Y à %H:%M")
+    except Exception:
+        when = hdr(msg.get("Date"))
+    head = f"Le {when}, {hdr(msg.get('From'))} a écrit :"
+    return head + "\n\n" + "\n".join("> " + line for line in body.splitlines())
+
+
+def build_draft(frm, to, cc, subject, body, original=None):
+    from email.message import EmailMessage
+    from email.utils import formatdate, make_msgid
+    msg = EmailMessage()
+    msg["From"] = frm
+    msg["To"] = to
+    if cc:
+        msg["Cc"] = cc
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    domain = frm.rsplit("@", 1)[-1].strip("> ") or "localhost"
+    msg["Message-ID"] = make_msgid(domain=domain)
+    text = body.rstrip() + "\n"
+    if original is not None:
+        mid = (original.get("Message-ID") or "").strip()
+        if mid:
+            msg["In-Reply-To"] = mid
+            refs = " ".join(x for x in ((original.get("References") or "").split() + [mid]) if x)
+            msg["References"] = refs
+        text += "\n" + quote_original(original) + "\n"
+    msg.set_content(text, subtype="plain", charset="utf-8")
+    return msg
+
+
+def cmd_draft(a):
+    try:
+        req = json.load(sys.stdin)
+    except Exception as e:
+        die(f"Entree JSON invalide : {e}")
+    name = str(req.get("account") or "")
+    if name not in DRAFT_ACCOUNTS:
+        die(f"Le depot de brouillons n'est pas autorise pour le compte '{name}'. Comptes autorises : {', '.join(DRAFT_ACCOUNTS) or 'aucun'}.")
+    body = str(req.get("body") or "")
+    if not body.strip():
+        die("Le corps du brouillon est vide.")
+    if len(body) > MAX_DRAFT_CHARS:
+        die(f"Brouillon trop long ({len(body)} caracteres, maximum {MAX_DRAFT_CHARS}).")
+    to, cc, subject = (str(req.get(k) or "").strip() for k in ("to", "cc", "subject"))
+    for field in (to, cc, subject):
+        if "\n" in field or "\r" in field:
+            die("Retour a la ligne interdit dans les champs to, cc et subject.")
+    reply_uid = str(req.get("reply_uid") or "").strip()
+    reply_folder = str(req.get("reply_folder") or "INBOX")
+
+    acc = pick_accounts(load_config(), name)[0]
+    m = connect(acc)
+    folders = list_folders(m)
+    drafts = find_folder(folders, "\\drafts", ("drafts", "brouillons", "inbox.drafts", "draft"))
+    if not drafts:
+        m.logout()
+        die("Dossier des brouillons introuvable sur ce compte.")
+
+    original = None
+    if reply_uid:
+        typ, _ = m.select(quote(reply_folder), readonly=True)
+        if typ != "OK":
+            m.logout()
+            die(f"Dossier introuvable : {reply_folder}")
+        typ, data = m.uid("FETCH", reply_uid, "(BODY.PEEK[])")
+        raw = next((p[1] for p in data or [] if isinstance(p, tuple)), None)
+        if raw is None:
+            m.logout()
+            die(f"Message introuvable : uid {reply_uid} dans {reply_folder}")
+        original = email.message_from_bytes(raw, policy=email.policy.default)
+        if not to:
+            to = hdr(original.get("Reply-To") or original.get("From"))
+        if not subject:
+            osub = hdr(original.get("Subject"))
+            subject = osub if re.match(r"(?i)\s*re\s*:", osub) else "Re: " + osub
+    if not to:
+        m.logout()
+        die("Destinataire manquant (to), ou reply_uid pour repondre a un message.")
+    if not subject:
+        m.logout()
+        die("Objet manquant (subject).")
+
+    frm = last_sent_from(m, folders, acc["user"])
+    msg = build_draft(frm, to, cc, subject, body, original)
+    typ, data = m.append(quote(drafts), "(\\Draft \\Seen)", imaplib.Time2Internaldate(time.time()), msg.as_bytes())
+    m.logout()
+    if typ != "OK":
+        die(f"Le serveur a refuse le brouillon : {data}")
+    print(json.dumps({
+        "ok": True, "account": acc["name"], "folder": drafts, "from": frm, "to": to, "cc": cc,
+        "subject": subject, "reply_to_uid": reply_uid or None,
+        "note": "Brouillon depose. Rien n'a ete envoye : l'envoi se fait a la main depuis la boite.",
+    }, ensure_ascii=False, indent=1))
+
+
 def main():
     p = argparse.ArgumentParser(description="Lecture seule de boites mail en IMAP")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -567,6 +702,9 @@ def main():
     s.add_argument("--max-chars", type=int, default=20000)
     s.add_argument("--save-attachments", metavar="DOSSIER")
     s.set_defaults(fn=cmd_read)
+
+    s = sub.add_parser("draft", help="deposer un brouillon (JSON sur l'entree standard), sans rien envoyer")
+    s.set_defaults(fn=cmd_draft)
 
     a = p.parse_args()
     a.fn(a)

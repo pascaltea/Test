@@ -77,3 +77,11 @@ Le coffre garde tout son historique, mais sur le même disque. Pour en avoir une
 3. Le script affiche une clé : la coller dans le dépôt (Settings > Deploy keys, avec « Allow write access »), puis relancer la même commande.
 
 La sauvegarde part ensuite chaque nuit vers 5h40. La clé ne donne accès qu'à ce dépôt.
+
+## Brouillons (dépôt uniquement, jamais d'envoi)
+
+L'outil `mail_draft` dépose un brouillon dans le dossier Brouillons d'un compte. Il passe par IMAP, qui ne sait pas envoyer de mail : l'envoi reste toujours manuel, depuis la boîte.
+
+Par défaut, seul le compte `dts` est autorisé. Pour changer la liste, ajouter dans `/etc/mail-mcp.env` une ligne `MAIL_DRAFT_ACCOUNTS=dts,autre` puis `sudo systemctl restart mail-mcp`.
+
+Pour une réponse, le brouillon reprend le destinataire, l'objet « Re: », le fil de discussion et la citation du message d'origine. Le nom d'expéditeur est repris du dernier mail envoyé.
