@@ -48,4 +48,22 @@ sudo -u mailmcp -H python3 /opt/mail-mcp/mail.py search --limit 3               
 ## Limites de cette version
 
 - Les pièces jointes sont listées (nom, type, taille) mais leur contenu n'est pas transmis.
-- Outlook.com et Microsoft 365 refusent souvent l'IMAP par mot de passe.
+- Outlook.com n'accepte plus les mots de passe : utiliser `add-outlook` (voir ci-dessous).
+
+## Ajouter une boîte Outlook.com / Hotmail
+
+Microsoft impose une connexion par code (OAuth). Il faut une inscription d'application Microsoft Entra, faite une fois :
+
+1. entra.microsoft.com > Inscriptions d'applications > Nouvelle inscription. Types de comptes : comptes personnels Microsoft (ou « tout annuaire et comptes personnels »). Pas d'URI de redirection.
+2. Authentification > Paramètres avancés > Autoriser les flux clients publics : Oui.
+3. Autorisations d'API > Ajouter > API utilisées par mon organisation > Office 365 Exchange Online > Autorisations déléguées > IMAP.AccessAsUser.All. Ajouter aussi Microsoft Graph > offline_access.
+4. Copier l'« ID d'application (client) ». Ce n'est pas un secret.
+5. Dans Outlook.com : Paramètres > Courrier > Transfert et IMAP > autoriser l'IMAP.
+
+Puis sur le serveur :
+
+```bash
+sudo -u mailmcp -H python3 /opt/mail-mcp/mail.py add-outlook --name outlook --user ADRESSE --client-id ID_APPLICATION
+```
+
+La commande affiche un code à saisir sur microsoft.com/devicelogin. Aucun mot de passe n'est stocké, seulement un jeton révocable depuis account.microsoft.com (Confidentialité > Applications et services).

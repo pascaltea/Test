@@ -22,6 +22,10 @@ import os
 import re
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from email.header import decode_header, make_header
 from email.utils import parsedate_to_datetime
 
@@ -103,12 +107,94 @@ def pick_accounts(cfg, name):
     return [dict(cfg[name], name=name)]
 
 
+
+# ---------- Microsoft (Outlook.com, Hotmail, Live) : connexion OAuth2 ----------
+# Microsoft n'accepte plus les mots de passe en IMAP. On passe par le "device code" :
+# l'utilisateur saisit un code sur microsoft.com/devicelogin, et on garde un jeton
+# de rafraichissement dans la config (droits 600). Aucun mot de passe n'est stocke.
+
+MS_AUTHORITY = os.environ.get("CLAUDE_MAIL_MS_AUTHORITY", "https://login.microsoftonline.com")
+MS_SCOPE = "https://outlook.office.com/IMAP.AccessAsUser.All offline_access"
+MS_HOST = "outlook.office365.com"
+
+
+def ms_post(tenant, endpoint, fields):
+    url = f"{MS_AUTHORITY}/{tenant}/oauth2/v2.0/{endpoint}"
+    data = urllib.parse.urlencode(fields).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=30) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode())
+        except Exception:
+            return {"error": f"http_{e.code}", "error_description": str(e)}
+    except OSError as e:
+        return {"error": "network", "error_description": str(e)}
+
+
+def ms_device_login(client_id, tenant):
+    d = ms_post(tenant, "devicecode", {"client_id": client_id, "scope": MS_SCOPE})
+    if "device_code" not in d:
+        die(f"Microsoft a refuse la demande : {d.get('error')} - {d.get('error_description', '')[:300]}")
+    print("\n  1) Ouvrir : " + d.get("verification_uri", "https://microsoft.com/devicelogin"))
+    print("  2) Saisir le code : " + d["user_code"])
+    print("  3) Se connecter avec le compte Outlook et accepter.\n  En attente...", flush=True)
+    wait = int(d.get("interval", 5))
+    end = time.time() + int(d.get("expires_in", 900))
+    while time.time() < end:
+        time.sleep(wait)
+        t = ms_post(tenant, "token", {
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "client_id": client_id, "device_code": d["device_code"],
+        })
+        if "access_token" in t:
+            return t
+        err = t.get("error")
+        if err == "authorization_pending":
+            continue
+        if err == "slow_down":
+            wait += 5
+            continue
+        die(f"Connexion Microsoft echouee : {err} - {t.get('error_description', '')[:300]}")
+    die("Delai depasse : le code n'a pas ete saisi a temps. Relancer la commande.")
+
+
+def ms_access_token(acc):
+    """Renvoie un jeton d'acces valide ; renouvelle et enregistre le jeton de rafraichissement."""
+    if acc.get("access_token") and acc.get("expires_at", 0) > time.time() + 120:
+        return acc["access_token"]
+    t = ms_post(acc.get("tenant", "consumers"), "token", {
+        "grant_type": "refresh_token", "client_id": acc["client_id"],
+        "refresh_token": acc["refresh_token"], "scope": MS_SCOPE,
+    })
+    if "access_token" not in t:
+        die(f"[{acc['name']}] Session Microsoft expiree ou revoquee ({t.get('error')}). "
+            f"Relancer : mail.py add-outlook --name {acc['name']} --user {acc['user']} --client-id {acc['client_id']}")
+    cfg = load_config()
+    entry = cfg.get(acc["name"], {})
+    entry.update(access_token=t["access_token"], expires_at=int(time.time()) + int(t.get("expires_in", 3600)))
+    if t.get("refresh_token"):
+        entry["refresh_token"] = t["refresh_token"]
+    cfg[acc["name"]] = entry
+    save_config(cfg)
+    return t["access_token"]
+
+
+def xoauth2(user, token):
+    return ("user=%s\x01auth=Bearer %s\x01\x01" % (user, token)).encode()
+
+
 # ---------- IMAP ----------
 
 def connect(acc):
     try:
         m = imaplib.IMAP4_SSL(acc["host"], int(acc.get("port", 993)), timeout=30)
-        m.login(acc["user"], get_password(acc))
+        if acc.get("auth") == "ms-oauth":
+            token = acc.get("_token") or ms_access_token(acc)
+            m.authenticate("XOAUTH2", lambda _c: xoauth2(acc["user"], token))
+        else:
+            m.login(acc["user"], get_password(acc))
         return m
     except imaplib.IMAP4.error as e:
         die(f"[{acc['name']}] Connexion refusee par le serveur : {e}")
@@ -320,6 +406,24 @@ def cmd_add(a):
     print(f"OK : compte '{a.name}' connecte. Mot de passe range dans : {where}")
 
 
+def cmd_add_outlook(a):
+    cfg = load_config()
+    t = ms_device_login(a.client_id, a.tenant)
+    acc = {"name": a.name, "host": MS_HOST, "port": 993, "user": a.user, "auth": "ms-oauth", "_token": t["access_token"]}
+    m = connect(acc)
+    m.logout()
+    if not t.get("refresh_token"):
+        die("Microsoft n'a pas fourni de jeton de rafraichissement (portee offline_access refusee).")
+    cfg[a.name] = {
+        "host": MS_HOST, "port": 993, "user": a.user, "auth": "ms-oauth",
+        "client_id": a.client_id, "tenant": a.tenant,
+        "refresh_token": t["refresh_token"], "access_token": t["access_token"],
+        "expires_at": int(time.time()) + int(t.get("expires_in", 3600)),
+    }
+    save_config(cfg)
+    print(f"OK : compte '{a.name}' connecte via Microsoft. Jetons ranges dans : {CONFIG} (droits 600)")
+
+
 def cmd_remove(a):
     cfg = load_config()
     acc = cfg.pop(a.name, None)
@@ -423,6 +527,13 @@ def main():
     s.add_argument("--port", type=int, default=993)
     s.add_argument("--no-keychain", action="store_true")
     s.set_defaults(fn=cmd_add)
+
+    s = sub.add_parser("add-outlook", help="ajouter un compte Outlook.com / Hotmail (connexion Microsoft par code)")
+    s.add_argument("--name", required=True)
+    s.add_argument("--user", required=True, help="adresse Outlook complete")
+    s.add_argument("--client-id", required=True, help="ID d'application (client) de l'inscription Microsoft Entra")
+    s.add_argument("--tenant", default="consumers", help="consumers (comptes perso), common, ou ID d'annuaire")
+    s.set_defaults(fn=cmd_add_outlook)
 
     s = sub.add_parser("remove")
     s.add_argument("--name", required=True)
