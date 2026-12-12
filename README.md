@@ -67,3 +67,13 @@ sudo -u mailmcp -H python3 /opt/mail-mcp/mail.py add-outlook --name outlook --us
 ```
 
 La commande affiche un code à saisir sur microsoft.com/devicelogin. Aucun mot de passe n'est stocké, seulement un jeton révocable depuis account.microsoft.com (Confidentialité > Applications et services).
+
+## Sauvegarder le coffre Cerveau perso hors du serveur
+
+Le coffre garde tout son historique, mais sur le même disque. Pour en avoir une copie ailleurs chaque nuit :
+
+1. Créer un dépôt **privé** vide sur GitHub, par exemple `cerveau-perso`.
+2. Sur le serveur : `sudo bash ~/mail-mcp-vps/cerveau/sauvegarde.sh git@github.com:COMPTE/cerveau-perso.git`
+3. Le script affiche une clé : la coller dans le dépôt (Settings > Deploy keys, avec « Allow write access »), puis relancer la même commande.
+
+La sauvegarde part ensuite chaque nuit vers 5h40. La clé ne donne accès qu'à ce dépôt.
