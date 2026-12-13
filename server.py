@@ -45,7 +45,19 @@ mcp = FastMCP(
 RO = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 
 
+def journal(msg: str) -> None:
+    """Journal des acces, lisible avec : sudo journalctl -u mail-mcp. Jamais de cle ni de contenu de mail."""
+    print(f"[acces] {msg}", file=sys.stderr, flush=True)
+
+
 async def run_mail(*args: str, stdin: Optional[bytes] = None) -> str:
+    compte = args[args.index("--account") + 1] if "--account" in args else "-"
+    if stdin is not None:
+        try:
+            compte = str(json.loads(stdin).get("account") or "-")
+        except Exception:
+            pass
+    journal(f"outil={args[0]} compte={compte}")
     proc = await asyncio.create_subprocess_exec(
         sys.executable, MAIL, *args,
         stdin=asyncio.subprocess.PIPE if stdin is not None else None,
@@ -169,8 +181,13 @@ class RequireKey:
             headers.get("x-api-key", ""),
             headers.get("api-key", ""),
         ]
+        ip = (headers.get("x-forwarded-for", "").split(",")[0].strip()
+              or (scope.get("client") or ["?"])[0])
         if any(c and hmac.compare_digest(c.encode(), TOKEN.encode()) for c in candidates):
+            if scope.get("method") == "POST":
+                journal(f"requete ip={ip}")
             return await self.app(scope, receive, send)
+        journal(f"REFUS cle absente ou fausse ip={ip}")
         body = b'{"error":"unauthorized"}'
         await send({"type": "http.response.start", "status": 401,
                     "headers": [(b"content-type", b"application/json"),

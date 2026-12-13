@@ -89,3 +89,10 @@ Pour une réponse, le brouillon reprend le destinataire, l'objet « Re: », le f
 La police et la signature sont recopiées à l'identique depuis le dernier mail envoyé en HTML qui porte la signature complète (les 40 derniers mails envoyés sont examinés). Si aucun n'est trouvé, le brouillon est en texte simple.
 
 Si la signature diffère d'un appareil à l'autre, ajouter dans `/etc/mail-mcp.env` la ligne `MAIL_DRAFT_SIGNATURE=caps` pour toujours reprendre celle où le nom est en capitales (`mixed` pour l'autre, `recent` par défaut pour la plus récente), puis `sudo systemctl restart mail-mcp`.
+
+## Journal des accès
+
+Chaque appel au connecteur mail est noté dans le journal du service : l'heure, l'adresse d'où vient la requête, l'outil utilisé et le compte visé. Les tentatives sans la bonne clé y figurent aussi. Aucune clé ni contenu de mail n'y est écrit.
+
+- Les accès du jour : `sudo journalctl -u mail-mcp --since today | grep acces`
+- Les tentatives refusées : `sudo journalctl -u mail-mcp | grep REFUS`

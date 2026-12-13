@@ -905,7 +905,7 @@ def clean_quoted_html(src, keep_cids=()):
     root = parse_html(src)
     body = next((n for n in root.walk() if n.tag == "body"), root)
     used = []
-    for n in list(body.walk()):
+    for n in list(root.walk()):
         drop = n.tag == "script"
         if n.tag == "img":
             ref = urllib.parse.unquote((n.attrs.get("src") or "").strip())
@@ -917,7 +917,10 @@ def clean_quoted_html(src, keep_cids=()):
                     drop = True
         if drop and n.parent is not None:
             n.parent.children.remove(n)
-    return "".join(c.html() for c in body.children), used
+    # les styles declares dans l'en-tete du message d'origine (interlignes, marges) suivent la citation
+    head = next((n for n in root.walk() if n.tag == "head"), None)
+    styles = "".join(n.html() for n in head.children if n.tag == "style") if head is not None and head is not body else ""
+    return styles + "".join(c.html() for c in body.children), used
 
 
 def text_to_html(text, para_open, para_tag):
