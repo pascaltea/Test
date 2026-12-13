@@ -769,6 +769,13 @@ def analyse_sent_html(src, name):
     sig_text = sig_text.replace("\xa0", " ")
     if not (40 <= len(sig_text) <= 1500) or not (re.search(r"\d[\d .]{6,}\d", sig_text) or "www." in sig_text.lower() or "@" in sig_text):
         return None  # signature courte (prenom seul) : on cherche un mail avec la signature complete
+    lead_blank = False
+    for n in (x for top in sig for x in top.walk()):
+        if n.tag == "br":
+            lead_blank = True
+            break
+        if n.tag is None and html.unescape(n.data).replace("\xa0", " ").strip():
+            break
     sig_chain = [a for a in reversed(list(e.ancestors())) if a.tag not in ("#root", "html", "body")]
     sig_html = "".join(n.html() for n in sig)
     sig_style = font_style([body] + sig_chain)
@@ -791,17 +798,31 @@ def analyse_sent_html(src, name):
     head_styles = "".join(n.html() for n in head.children if n.tag == "style") if head else ""
     body_attrs = body.raw[5:-1] if body.tag == "body" and body.raw.lower().startswith("<body") else ""
     return {"sig_html": sig_html, "sig_text": sig_text, "text_style": font_style(chain),
-            "para_open": para_open, "para_tag": para_tag, "head_styles": head_styles, "body_attrs": body_attrs}
+            "para_open": para_open, "para_tag": para_tag, "head_styles": head_styles, "body_attrs": body_attrs,
+            "lead_blank": lead_blank}
 
 
 def html_part(msg):
+    """Code HTML du message. Certains logiciels (Mail d'Apple avec une image dans le texte) decoupent
+    le message en plusieurs morceaux HTML : ils sont alors recolles dans l'ordre."""
+    parts = []
     for part in msg.walk():
         if not part.is_multipart() and part.get_content_type() == "text/html" and not part.get_filename():
             try:
-                return part.get_content()
+                parts.append(part.get_content())
             except Exception:
-                return (part.get_payload(decode=True) or b"").decode("utf-8", "replace")
-    return ""
+                parts.append((part.get_payload(decode=True) or b"").decode("utf-8", "replace"))
+    if len(parts) <= 1:
+        return parts[0] if parts else ""
+    root = parse_html(parts[0])
+    body = next((n for n in root.walk() if n.tag == "body"), root)
+    for extra in parts[1:]:
+        r2 = parse_html(extra)
+        b2 = next((n for n in r2.walk() if n.tag == "body"), r2)
+        for c in b2.children:
+            c.parent = body
+            body.children.append(c)
+    return root.html()
 
 
 def sent_template(m, folders, name, scan=40, max_size=400000):
@@ -867,7 +888,7 @@ def text_to_html(text, para_open, para_tag):
 
 
 def build_html(body, tpl, original=None, body_html=None):
-    empty = f"{tpl['para_open']}<br></{tpl['para_tag']}>"
+    empty = "" if tpl.get("lead_blank") else f"{tpl['para_open']}<br></{tpl['para_tag']}>"
     inner = body_html if body_html else text_to_html(body, tpl["para_open"], tpl["para_tag"]) + empty + tpl["sig_html"]
     if tpl["text_style"] and not body_html:
         inner = f'<div style="{html.escape(tpl["text_style"], quote=True)}">{inner}</div>'
