@@ -870,14 +870,43 @@ def strip_signature(body, sig_text):
     return ("\n".join(lines[:cut]).rstrip() if len(removed) >= 2 else body.rstrip())
 
 
-def clean_quoted_html(src):
+MAX_INLINE_BYTES = 8 * 1024 * 1024
+
+
+def inline_images(msg):
+    """Images placees dans le texte du message d'origine (reperees par leur Content-ID)."""
+    out, total = {}, 0
+    for part in msg.walk():
+        cid = (part.get("Content-ID") or "").strip().strip("<>")
+        if part.is_multipart() or not cid or part.get_content_maintype() != "image":
+            continue
+        data = part.get_payload(decode=True) or b""
+        total += len(data)
+        if total > MAX_INLINE_BYTES:
+            break
+        out[cid] = (data, part.get_content_subtype(), hdr(part.get_filename()) or None)
+    return out
+
+
+def clean_quoted_html(src, keep_cids=()):
+    """Corps HTML du message cite. Les scripts sont retires ; une image du texte n'est gardee que si
+    elle est jointe au brouillon (keep_cids). Renvoie aussi la liste des images reellement utilisees."""
     root = parse_html(src)
     body = next((n for n in root.walk() if n.tag == "body"), root)
+    used = []
     for n in list(body.walk()):
-        if n.tag in ("script", "style") or (n.tag == "img" and (n.attrs.get("src") or "").lower().startswith("cid:")):
-            if n.parent is not None:
-                n.parent.children.remove(n)
-    return "".join(c.html() for c in body.children)
+        drop = n.tag == "script"
+        if n.tag == "img":
+            ref = urllib.parse.unquote((n.attrs.get("src") or "").strip())
+            if ref.lower().startswith("cid:"):
+                cid = ref[4:]
+                if cid in keep_cids:
+                    used.append(cid)
+                else:
+                    drop = True
+        if drop and n.parent is not None:
+            n.parent.children.remove(n)
+    return "".join(c.html() for c in body.children), used
 
 
 def text_to_html(text, para_open, para_tag):
@@ -887,12 +916,13 @@ def text_to_html(text, para_open, para_tag):
     return "".join(out)
 
 
-def build_html(body, tpl, original=None, body_html=None):
+def build_html(body, tpl, original=None, body_html=None, images=None):
+    """Renvoie (code HTML, liste des identifiants d'images du message d'origine a joindre)."""
     empty = "" if tpl.get("lead_blank") else f"{tpl['para_open']}<br></{tpl['para_tag']}>"
     inner = body_html if body_html else text_to_html(body, tpl["para_open"], tpl["para_tag"]) + empty + tpl["sig_html"]
     if tpl["text_style"] and not body_html:
         inner = f'<div style="{html.escape(tpl["text_style"], quote=True)}">{inner}</div>'
-    quoted = ""
+    quoted, used = "", []
     if original is not None:
         try:
             when = parsedate_to_datetime(original.get("Date")).strftime("%d.%m.%Y à %H:%M")
@@ -900,14 +930,14 @@ def build_html(body, tpl, original=None, body_html=None):
             when = hdr(original.get("Date"))
         oh = html_part(original)
         if oh:
-            oq = clean_quoted_html(oh)
+            oq, used = clean_quoted_html(oh, set(images or ()))
         else:
             ot, _ = body_and_attachments(original)
             oq = html.escape(ot[:MAX_DRAFT_CHARS], quote=False).replace("\n", "<br>")
         quoted = (f'<div><br></div><blockquote type="cite"><div>Le {html.escape(when)}, '
                   f'{html.escape(hdr(original.get("From")))} a écrit :</div><br>{oq}</blockquote>')
     return ('<html><head><meta http-equiv="content-type" content="text/html; charset=utf-8">'
-            f'{tpl["head_styles"]}</head><body{tpl["body_attrs"]}>{inner}{quoted}</body></html>')
+            f'{tpl["head_styles"]}</head><body{tpl["body_attrs"]}>{inner}{quoted}</body></html>'), used
 
 
 def build_draft(frm, to, cc, subject, body, original=None, tpl=None, body_html=None):
@@ -934,7 +964,14 @@ def build_draft(frm, to, cc, subject, body, original=None, tpl=None, body_html=N
         text += "\n" + quote_original(original) + "\n"
     msg.set_content(text, subtype="plain", charset="utf-8")
     if tpl is not None:
-        msg.add_alternative(build_html(body, tpl, original, body_html), subtype="html", charset="utf-8")
+        images = inline_images(original) if original is not None else {}
+        code, used = build_html(body, tpl, original, body_html, images)
+        msg.add_alternative(code, subtype="html", charset="utf-8")
+        part = msg.get_body(("html",))
+        for cid in dict.fromkeys(used):
+            data, subtype, fname = images[cid]
+            part.add_related(data, maintype="image", subtype=subtype, cid=f"<{cid}>",
+                             **({"filename": fname} if fname else {}), disposition="inline")
     return msg
 
 
