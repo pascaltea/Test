@@ -87,3 +87,5 @@ Par défaut, seul le compte `dts` est autorisé. Pour changer la liste, ajouter 
 Pour une réponse, le brouillon reprend le destinataire, l'objet « Re: », le fil de discussion et la citation du message d'origine. Le nom d'expéditeur est repris du dernier mail envoyé.
 
 La police et la signature sont recopiées à l'identique depuis le dernier mail envoyé en HTML qui porte la signature complète (les 40 derniers mails envoyés sont examinés). Si aucun n'est trouvé, le brouillon est en texte simple.
+
+Si la signature diffère d'un appareil à l'autre, ajouter dans `/etc/mail-mcp.env` la ligne `MAIL_DRAFT_SIGNATURE=caps` pour toujours reprendre celle où le nom est en capitales (`mixed` pour l'autre, `recent` par défaut pour la plus récente), puis `sudo systemctl restart mail-mcp`.

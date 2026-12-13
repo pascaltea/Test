@@ -825,6 +825,11 @@ def html_part(msg):
     return root.html()
 
 
+# Quelle signature reprendre quand l'utilisateur en a plusieurs (une par appareil) :
+# "recent" = celle du dernier mail envoye ; "caps" = celle ou le nom est en capitales ; "mixed" = l'autre.
+SIGNATURE_PREF = os.environ.get("MAIL_DRAFT_SIGNATURE", "recent").strip().lower()
+
+
 def sent_template(m, folders, name, scan=40, max_size=400000):
     """Cherche, du plus recent au plus ancien, un mail envoye en HTML qui porte la signature complete."""
     sent = find_folder(folders, "\\sent", ("sent", "sent items", "sent messages", "envoyés", "éléments envoyés", "inbox.sent"))
@@ -835,6 +840,9 @@ def sent_template(m, folders, name, scan=40, max_size=400000):
         return None
     typ, data = m.uid("SEARCH", None, "ALL")
     uids = (data[0] or b"").split() if typ == "OK" and data else []
+    fallback = None
+    if SIGNATURE_PREF != "recent":
+        scan = max(scan, 120)  # une variante precise peut dater de plusieurs jours
     for uid in reversed(uids[-scan:]):
         typ, data = m.uid("FETCH", uid.decode(), "(RFC822.SIZE)")
         meta = b" ".join(p if isinstance(p, bytes) else p[0] for p in data or [] if p)
@@ -854,8 +862,11 @@ def sent_template(m, folders, name, scan=40, max_size=400000):
             tpl = None
         if tpl:
             tpl["source_uid"] = uid.decode()
-            return tpl
-    return None
+            caps = tpl["sig_text"][:len(name)].isupper()
+            if SIGNATURE_PREF == "recent" or (SIGNATURE_PREF == "caps") == caps:
+                return tpl
+            fallback = fallback or tpl  # pas la variante voulue : on la garde en secours
+    return fallback
 
 
 def strip_signature(body, sig_text):
