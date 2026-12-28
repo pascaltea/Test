@@ -2,7 +2,8 @@ name: Mise à jour des bowlings
 
 on:
   schedule:
-    - cron: '17 4 * * 1'
+    # Lundi, puis jeudi pour rattraper un lundi raté
+    - cron: '17 4 * * 1,4'
   workflow_dispatch:
   push:
     paths:
@@ -14,31 +15,37 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
       - name: Télécharger les bowlings de France depuis OpenStreetMap
         run: |
           QUERY='[out:json][timeout:120];(node["leisure"="bowling_alley"](41.3,-5.2,51.2,9.7);way["leisure"="bowling_alley"](41.3,-5.2,51.2,9.7);node["leisure"="bowling_alley"](15.8,-61.85,16.55,-60.95);way["leisure"="bowling_alley"](15.8,-61.85,16.55,-60.95);node["leisure"="bowling_alley"](14.35,-61.25,14.9,-60.8);way["leisure"="bowling_alley"](14.35,-61.25,14.9,-60.8);node["leisure"="bowling_alley"](2.1,-54.6,5.8,-51.6);way["leisure"="bowling_alley"](2.1,-54.6,5.8,-51.6);node["leisure"="bowling_alley"](-21.45,55.2,-20.85,55.85);way["leisure"="bowling_alley"](-21.45,55.2,-20.85,55.85);node["leisure"="bowling_alley"](-13.05,45.0,-12.6,45.35);way["leisure"="bowling_alley"](-13.05,45.0,-12.6,45.35););out body center qt;'
-          for url in \
-            https://overpass-api.de/api/interpreter \
-            https://overpass.private.coffee/api/interpreter \
-            https://overpass.kumi.systems/api/interpreter \
-            https://maps.mail.ru/osm/tools/overpass/api/interpreter; do
-            echo "Essai : $url"
-            code=$(curl -sS -m 180 -o raw.json -w '%{http_code}' \
-              -A 'bowlingfacile.fr annuaire (+https://bowlingfacile.fr)' \
-              -H 'Accept: application/json' \
-              --data-urlencode "data=$QUERY" "$url" || echo 000)
-            echo "HTTP $code"
-            if [ "$code" = 200 ] && jq -e '.elements | length > 50' raw.json > /dev/null 2>&1; then
-              jq -c '{elements: [.elements[] | {type, id, lat, lon, center, tags}]}' raw.json > assets/bowlings.json
-              echo "$(jq '.elements | length' assets/bowlings.json) bowlings récupérés"
-              exit 0
-            fi
-            head -c 500 raw.json 2>/dev/null; echo
+          # Les pannes Overpass sont souvent passagères : 3 tours, avec une pause
+          for tour in 1 2 3; do
+            echo "Tour $tour/3"
+            for url in \
+              https://overpass-api.de/api/interpreter \
+              https://overpass.private.coffee/api/interpreter \
+              https://overpass.kumi.systems/api/interpreter \
+              https://maps.mail.ru/osm/tools/overpass/api/interpreter; do
+              echo "Essai : $url"
+              code=$(curl -sS -m 180 -o raw.json -w '%{http_code}' \
+                -A 'bowlingfacile.fr annuaire (+https://bowlingfacile.fr)' \
+                -H 'Accept: application/json' \
+                --data-urlencode "data=$QUERY" "$url" || echo 000)
+              echo "HTTP $code"
+              if [ "$code" = 200 ] && jq -e '.elements | length > 50' raw.json > /dev/null 2>&1; then
+                jq -c '{elements: [.elements[] | {type, id, lat, lon, center, tags}]}' raw.json > assets/bowlings.json
+                echo "$(jq '.elements | length' assets/bowlings.json) bowlings récupérés"
+                exit 0
+              fi
+              head -c 500 raw.json 2>/dev/null || true; echo
+            done
+            if [ "$tour" -lt 3 ]; then sleep $((tour * 120)); fi
           done
-          echo "Aucun serveur Overpass n'a répondu" >&2
+          echo "Aucun serveur Overpass n'a répondu après 3 tours" >&2
           exit 1
 
       - name: Enregistrer la liste si elle a changé
